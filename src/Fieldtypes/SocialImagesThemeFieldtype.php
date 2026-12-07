@@ -14,6 +14,8 @@ class SocialImagesThemeFieldtype extends Select
 
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function preProcess($value)
     {
         return parent::preProcess($this->validatedValue($value));
