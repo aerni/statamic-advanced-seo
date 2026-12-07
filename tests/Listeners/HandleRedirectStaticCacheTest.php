@@ -3,6 +3,7 @@
 use Aerni\AdvancedSeo\Facades\Redirect;
 use Aerni\AdvancedSeo\Tests\Concerns\EnablesRedirects;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Events\ResponsePrepared;
 use Statamic\Facades\Site;
 use Statamic\StaticCaching\Cacher;
 use Statamic\Testing\Concerns\PreventsSavingStacheItemsToDisk;
@@ -86,7 +87,14 @@ function cachePages(string ...$paths): Cacher
     $cacher = app(Cacher::class);
 
     foreach ($paths as $path) {
-        $cacher->cachePage(Request::create(url($path)), response('not found', 404));
+        $request = Request::create(url($path));
+        $response = response('not found', 404);
+
+        // ApplicationCacher only indexes the URL after ResponsePrepared
+        // (Statamic 6.44+). Dispatching it keeps this helper working on
+        // older versions that already tracked the URL in cachePage().
+        $cacher->cachePage($request, $response);
+        event(new ResponsePrepared($request, $response));
     }
 
     expect(cachedPaths($cacher))->toEqualCanonicalizing($paths);
