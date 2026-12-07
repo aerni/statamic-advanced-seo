@@ -23,6 +23,8 @@ class SeoFieldtype extends Fieldtype
 
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function preload(): array
     {
         return [
