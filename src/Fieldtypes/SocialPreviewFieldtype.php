@@ -14,6 +14,8 @@ class SocialPreviewFieldtype extends Fieldtype
 {
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function preload(): array
     {
         $parent = $this->field()->parent();

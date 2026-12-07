@@ -20,6 +20,8 @@ class SocialImageFieldtype extends Assets
 
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function augment($value)
     {
         $augmented = $this->shouldGenerateSocialImage()

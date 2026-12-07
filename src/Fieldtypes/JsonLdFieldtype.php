@@ -13,6 +13,8 @@ class JsonLdFieldtype extends Code
 
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     /**
      * Whether a schema is currently being augmented, used to bail on re-entry
      * (e.g. a schema referencing its own field) and prevent infinite recursion.

@@ -12,6 +12,8 @@ class TokenInputFieldtype extends Fieldtype
 {
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function augment($value): ?string
     {
         return Token::parse($value, $this->field);
