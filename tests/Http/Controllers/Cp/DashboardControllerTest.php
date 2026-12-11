@@ -27,6 +27,19 @@ it('passes groups to the dashboard', function () {
         ->assertInertia(fn ($page) => $page->has('groups'));
 });
 
+it('passes groups as a re-indexed list when the first group is filtered out', function () {
+    $role = tap(Role::make('seo_editor')->addPermission(['access cp', 'edit seo defaults', 'edit pages entries', 'access default site']))->save();
+    $user = tap(User::make()->assignRole('seo_editor'))->save();
+
+    $this->actingAs($user)
+        ->get(cp_route('advanced-seo.dashboard'))
+        ->assertOk()
+        ->assertInertia(fn ($page) => $page
+            ->has('groups', 1)
+            ->where('groups.0.type', 'collections')
+        );
+});
+
 it('passes redirects prop when redirects feature is enabled and user can manage redirects', function () {
     config(['advanced-seo.redirects.enabled' => true]);
     flushBlink();
