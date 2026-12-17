@@ -17,7 +17,9 @@ class DashboardController extends CpController
 {
     public function __invoke(): Response
     {
-        $groups = Seo::groups()->filter(fn (SeoSetGroup $group) => User::current()->can('viewAny', [SeoSet::class, $group]));
+        $groups = Seo::groups()
+            ->filter(fn (SeoSetGroup $group) => User::current()->can('viewAny', [SeoSet::class, $group]))
+            ->values();
 
         $canViewRedirects = Redirects::enabled() && User::current()->can('manage', Redirect::class);
 

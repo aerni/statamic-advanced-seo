@@ -12,6 +12,8 @@ class AlertFieldtype extends Fieldtype
 
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function preload(): array
     {
         return match ($this->config('alert')) {

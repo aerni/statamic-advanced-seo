@@ -5,11 +5,15 @@ namespace Aerni\AdvancedSeo\Redirects;
 use Carbon\Carbon;
 use Statamic\Contracts\Entries\Entry;
 use Statamic\Entries\GetDateFromPath;
-use Statamic\Entries\GetSlugFromPath;
 use Statamic\Facades\Antlers;
 use Statamic\Facades\Blink;
-use Statamic\Facades\YAML;
+use Statamic\Facades\Entry as EntryRepository;
+use Statamic\Facades\Stache;
+use Statamic\Facades\URL;
 
+/**
+ * @internal
+ */
 class EntryUrlChange
 {
     /**
@@ -24,51 +28,42 @@ class EntryUrlChange
             $original = $this->originalValues($entry);
             $current = $this->currentValues($entry, $original);
 
-            return $original->diff($current);
+            $changed = $original->diff($current);
+
+            return new EntryUrlValues(
+                slug: $changed->slug,
+                date: $this->changedDate($entry, $original->date, $changed->date),
+                data: $changed->data,
+            );
         });
     }
 
     public function forget(Entry $entry): void
     {
         Blink::forget($this->changedBlinkKey($entry));
-        Blink::forget($this->dataBlinkKey($entry));
+        Blink::forget($this->urlBlinkKey($entry));
+        Blink::forget($this->dateBlinkKey($entry));
     }
 
     /**
-     * Stache: the file still contains the old data; getOriginal() has already
-     * been replaced. Eloquent: there is no file, so getOriginal() still contains
-     * the pre-save data. Reuse the snapshot until this entry's save has been stashed.
-     *
-     * @return array<string, mixed>
-     */
-    public function originalData(Entry $entry): array
-    {
-        return Blink::once($this->dataBlinkKey($entry), fn () => ($path = $entry->initialPath())
-            ? YAML::file($path)->parse()
-            : $entry->getOriginal());
-    }
-
-    /**
-     * The date stored before this save.
+     * Keep the previous date until this entry's own save is stashed. Its origin
+     * may already have been saved before a localization reaches EntrySaving.
      */
     public function originalDate(Entry $entry): ?string
     {
-        $path = $entry->initialPath();
+        return Blink::once($this->dateBlinkKey($entry), fn () => $this->resolveOriginalDate($entry));
+    }
 
-        // Flat file with no path. There is no datetime column, so use getOriginal().
-        if (! $path && ! method_exists($entry, 'model')) {
-            return $entry->getOriginal('date');
-        }
-
-        // Eloquent: there is no file, so getOriginal() is still the pre-save date.
-        if (! $path) {
+    private function resolveOriginalDate(Entry $entry): ?string
+    {
+        if ($this->isEloquentEntry($entry)) {
             return $this->eloquentOriginalDate($entry);
         }
 
         // Flat file: the previous date is still in the filename. A localization
         // that inherits its date has none, so the origin's stored date is used.
-        // getOriginal() has already been replaced.
-        if ($date = (new GetDateFromPath)($path)) {
+        // getOriginal('date') only keeps the minute.
+        if ($date = (new GetDateFromPath)($entry->initialPath())) {
             return $date;
         }
 
@@ -85,33 +80,13 @@ class EntryUrlChange
     }
 
     /**
-     * Let the routing compute the URL the entry had before this save.
-     * The previous slug, date, and stored data are applied to a copy so the
-     * entry Statamic is about to save is left untouched. Restoring the data
-     * also preserves absent fields, which inherit rather than store null.
-     * The cached uri has to be flushed: the copy shares the entry id.
+     * The URL before this save, resolved using the entry's storage driver.
      */
     public function originalUrl(Entry $entry, EntryUrlValues $values): ?string
     {
-        $copy = clone $entry;
-
-        if ($values->slug !== null) {
-            $copy->slug($values->slug);
-        }
-
-        if ($values->date !== null) {
-            $copy->date($values->date);
-        }
-
-        $copy->data($this->originalData($entry));
-
-        Blink::store('entry-uris')->forget($copy->id());
-
-        $url = $copy->absoluteUrlWithoutRedirect();
-
-        Blink::store('entry-uris')->forget($entry->id());
-
-        return $url;
+        return $this->isEloquentEntry($entry)
+            ? $this->eloquentOriginalUrl($entry)
+            : $this->stacheOriginalUrl($entry, $values);
     }
 
     /**
@@ -141,9 +116,14 @@ class EntryUrlChange
         return "advanced-seo::automatic-redirects::changed::{$entry->id()}::{$entry->locale()}";
     }
 
-    private function dataBlinkKey(Entry $entry): string
+    private function dateBlinkKey(Entry $entry): string
     {
-        return "advanced-seo::automatic-redirects::data::{$entry->id()}::{$entry->locale()}";
+        return "advanced-seo::automatic-redirects::date::{$entry->id()}::{$entry->locale()}";
+    }
+
+    private function urlBlinkKey(Entry $entry): string
+    {
+        return "advanced-seo::automatic-redirects::url::{$entry->id()}::{$entry->locale()}";
     }
 
     /**
@@ -152,25 +132,8 @@ class EntryUrlChange
      */
     private function originalValues(Entry $entry): EntryUrlValues
     {
-        // Flat file: the previous slug and date are still in the filename.
-        // getOriginal() has already been replaced with the new values.
-        if ($path = $entry->initialPath()) {
-            $slug = (new GetSlugFromPath)($path);
-
-            // A collection without slugs names the file after the id. That is no slug.
-            if (! $entry->collection()->requiresSlugs() && $slug === $entry->id()) {
-                $slug = null;
-            }
-
-            return new EntryUrlValues(
-                slug: $slug,
-                date: $this->originalDate($entry),
-                data: $this->routeFieldValues($entry),
-            );
-        }
-
-        // First save. getOriginal() is still empty, and an Eloquent entry has no
-        // model yet. An empty result means this save changed nothing.
+        // getOriginal() has no slug until the entry has been saved. Reading the
+        // date and route fields here would make that first save look like a move.
         if (! array_key_exists('slug', $entry->getOriginal())) {
             return new EntryUrlValues;
         }
@@ -183,10 +146,9 @@ class EntryUrlChange
     }
 
     /**
-     * Route-field values from the file, or from getOriginal() when there is no file.
+     * Route-field values from the snapshot.
      * Tokens come from this entry's route and from localization routes, which
-     * can use a field this route does not. Null when nothing uses a field
-     * token, so the file is left unread.
+     * can use a field this route does not. Null when nothing uses a field token.
      *
      * @return array<string, mixed>|null
      */
@@ -202,7 +164,7 @@ class EntryUrlChange
             return null;
         }
 
-        $source = $this->originalData($entry);
+        $source = $entry->getOriginal();
 
         // A stored null is its own value. An absent field inherits, so compare
         // the origin value instead of collapsing both to null.
@@ -290,14 +252,35 @@ class EntryUrlChange
     }
 
     /**
+     * Include date changes hidden by identical formatted times during DST.
+     */
+    private function changedDate(Entry $entry, ?string $originalDate, ?string $changedDate): ?string
+    {
+        if ($originalDate === null) {
+            return null;
+        }
+
+        $dateChanged = $this->storedOriginalUrlIfChanged($entry) !== null
+            || ($this->isEloquentEntry($entry) && $entry->isDirty('date'));
+
+        return $changedDate ?? ($dateChanged ? $originalDate : null);
+    }
+
+    /**
      * The public date when the filename has none. Statamic uses the last modified time.
      */
     private function lastModifiedDate(Entry $entry): string
     {
         // Both the date and updated_at may already have changed on the entry.
         // Restore the stored data before resolving the fallback date.
+        // updated_at is excluded from the snapshot, so read the previously saved entry.
         $copy = clone $entry;
-        $copy->data($this->originalData($entry));
+
+        $copy->data([
+            ...$entry->getOriginal(),
+            'updated_at' => EntryRepository::find($entry->id())?->get('updated_at'),
+        ]);
+
         $copy->date(null);
 
         $format = 'Y-m-d';
@@ -311,6 +294,96 @@ class EntryUrlChange
         }
 
         return $copy->date()->copy()->setTimezone(config('app.timezone'))->format($format);
+    }
+
+    /**
+     * Use the indexed URL captured while checking date changes. Otherwise
+     * reconstruct the URL from the previous slug, date, and stored data.
+     * Restoring the data preserves absent fields that inherit from an origin.
+     * The copy shares the entry id, so flush its URI cache before and after.
+     */
+    private function stacheOriginalUrl(Entry $entry, EntryUrlValues $values): ?string
+    {
+        if ($url = Blink::get($this->urlBlinkKey($entry))) {
+            return $url;
+        }
+
+        if ($values->isEmpty()) {
+            return null;
+        }
+
+        $copy = clone $entry;
+
+        if ($values->slug !== null) {
+            $copy->slug($values->slug);
+        }
+
+        if ($values->date !== null) {
+            $copy->date($values->date);
+        }
+
+        $copy->data($entry->getOriginal());
+
+        Blink::store('entry-uris')->forget($copy->id());
+
+        $url = $copy->absoluteUrlWithoutRedirect();
+
+        Blink::store('entry-uris')->forget($entry->id());
+
+        return $url;
+    }
+
+    /**
+     * The saved URI can reveal a date move hidden by identical local times.
+     * A rebuilt Stache index may already contain the edited URI, so only
+     * retain a different URL.
+     */
+    private function storedOriginalUrlIfChanged(Entry $entry): ?string
+    {
+        return Blink::once($this->urlBlinkKey($entry), function () use ($entry) {
+            $uri = $this->isEloquentEntry($entry)
+                ? $entry->model()?->getOriginal('uri')
+                : Stache::store('entries')->store($entry->collectionHandle())->index('uri')->get($entry->id());
+
+            if (! $uri) {
+                return null;
+            }
+
+            Blink::store('entry-uris')->forget($entry->id());
+            Blink::store('structure-uris')->forget($entry->id());
+            $currentUri = $entry->uri();
+            Blink::store('entry-uris')->forget($entry->id());
+            Blink::store('structure-uris')->forget($entry->id());
+
+            if ($uri === $currentUri) {
+                return null;
+            }
+
+            return str_starts_with($uri, '/')
+                ? URL::assemble($entry->site()->absoluteUrl(), $uri)
+                : $uri;
+        });
+    }
+
+    /**
+     * A file path takes precedence because custom file entries may also expose model().
+     */
+    private function isEloquentEntry(Entry $entry): bool
+    {
+        return ! $entry->initialPath() && method_exists($entry, 'model');
+    }
+
+    private function eloquentOriginalUrl(Entry $entry): ?string
+    {
+        $uri = $entry->model()?->getOriginal('uri');
+
+        if (! $uri) {
+            return null;
+        }
+
+        return str_starts_with($uri, '/')
+            ? URL::assemble($entry->site()->absoluteUrl(), $uri)
+            : $uri;
     }
 
     /**

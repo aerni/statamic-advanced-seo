@@ -19,6 +19,9 @@ use Statamic\Facades\URL;
 use Statamic\Structures\CollectionTree;
 use Statamic\Taxonomies\LocalizedTerm;
 
+/**
+ * @internal
+ */
 class AutomaticEntryRedirects
 {
     use ResolvesTermUrls;
@@ -49,6 +52,7 @@ class AutomaticEntryRedirects
     public function __construct(
         private EntryUrlChange $urls,
         private AutomaticRedirectWriter $redirects,
+        private AutomaticTaxonomyRedirects $taxonomies,
     ) {}
 
     public function stash(Entry $entry): void
@@ -57,6 +61,12 @@ class AutomaticEntryRedirects
         $this->stashMovedByParent($entry);
         $this->stashMovedByOrigin($entry);
         $this->stashMovedByMount($entry);
+
+        // origin($id) forgets the blinked origin. The id itself stays the same.
+        // Do this after the old URLs are captured, so the index update records the new URI.
+        if ($entry->hasOrigin()) {
+            $entry->origin($entry->origin()->id());
+        }
 
         // The next save() of this entry in this process has to read its own values.
         $this->urls->forget($entry);
@@ -101,7 +111,7 @@ class AutomaticEntryRedirects
 
         unset($this->affectedEntries[$key], $this->affectedCollectionTerms[$key]);
 
-        if ($paths === [] && $terms === []) {
+        if ($paths === [] && $terms === [] && ! $this->taxonomies->hasStashedPaths($key)) {
             return;
         }
 
@@ -112,6 +122,7 @@ class AutomaticEntryRedirects
         $this->rewriteCollections($this->idsByCollection($paths, $tree->handle()));
 
         $this->redirectAffected($paths, $terms);
+        $this->taxonomies->create($key);
     }
 
     /**
@@ -154,8 +165,8 @@ class AutomaticEntryRedirects
     }
 
     /**
-     * Stash this entry's original URL when its slug, date, or a route field
-     * changed, it is live now, and it was live before this save. Keep a path
+     * Stash the previous URL when the entry is live now and was live before.
+     * After saving, the URL comparison decides whether it moved. Keep a path
      * already captured by the origin before it changed inherited values.
      */
     private function stashMovedByOwnChange(Entry $entry): void
@@ -169,10 +180,6 @@ class AutomaticEntryRedirects
         }
 
         $changed = $this->urls->changedValues($entry);
-
-        if ($changed->isEmpty()) {
-            return;
-        }
 
         if (! $originalUrl = $this->urls->originalUrl($entry, $changed)) {
             return;
@@ -213,7 +220,7 @@ class AutomaticEntryRedirects
      */
     private function wasPublished(Entry $entry): bool
     {
-        return (bool) ($this->urls->originalData($entry)['published'] ?? (bool) $entry->initialPath());
+        return (bool) ($entry->getOriginal('published') ?? (bool) $entry->initialPath());
     }
 
     /**
@@ -387,7 +394,7 @@ class AutomaticEntryRedirects
 
         unset($this->affectedEntries[$entry->id()], $this->affectedCollectionTerms[$entry->id()]);
 
-        if ($paths === [] && $terms === []) {
+        if ($paths === [] && $terms === [] && ! $this->taxonomies->hasStashedPaths($entry->id())) {
             return;
         }
 
@@ -405,6 +412,7 @@ class AutomaticEntryRedirects
         }
 
         $this->redirectAffected($paths, $terms);
+        $this->taxonomies->create($entry->id());
     }
 
     /**
@@ -567,6 +575,7 @@ class AutomaticEntryRedirects
         }
 
         $this->stashAffectedCollectionTerms($key, $mount, $collections);
+        $this->taxonomies->stash($key, $mount->locale(), $collections, $this->originalPath($mount));
 
         $entries = EntryFacade::query()
             ->whereIn('collection', $collections->map->handle()->all())

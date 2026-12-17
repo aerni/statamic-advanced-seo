@@ -12,6 +12,8 @@ class SiteOriginsFieldtype extends Fieldtype
 {
     protected $selectable = false;
 
+    protected $selectableInForms = false;
+
     public function preProcess($data): array
     {
         $set = $this->field->parent();

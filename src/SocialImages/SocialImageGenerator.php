@@ -5,15 +5,14 @@ namespace Aerni\AdvancedSeo\SocialImages;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
-use Spatie\Browsershot\Browsershot;
 use Spatie\LaravelScreenshot\Facades\Screenshot;
 use Statamic\Contracts\Assets\Asset;
 use Statamic\Contracts\Assets\AssetContainer as Container;
 use Statamic\Contracts\Entries\Entry;
 use Statamic\Contracts\Taxonomies\Term;
 use Statamic\Facades\AssetContainer;
+use Statamic\Statamic;
 
 class SocialImageGenerator
 {
@@ -26,25 +25,48 @@ class SocialImageGenerator
         $this->container = AssetContainer::find(config('advanced-seo.social_images.container', 'assets'));
     }
 
+    /**
+     * Generate the social image for this content.
+     *
+     * A page render and a queued job can both call this while a screenshot is
+     * still running. Each run writes a new file and then deletes the other
+     * files for this entry, so the second run removes the PNG the first run
+     * just wrote.
+     *
+     * A page render waits for the image, but gives up before PHP times out the
+     * request. A queued job waits so it still writes the image after an
+     * in-request generation finishes. A later run whose template still matches
+     * the stored hash returns the existing image. A template that changed
+     * since that hash still generates.
+     */
     public function generate(): Asset
     {
-        $this->ensureDirectoryExists();
-        $this->deletePreviousImages();
+        $lock = "advanced-seo.social-image.generate.{$this->id()}";
+        $wait = Statamic::isWorker() ? 170 : 20;
 
-        Screenshot::url($this->templateUrl())
-            ->width($this->socialImage->width())
-            ->height($this->socialImage->height())
-            ->deviceScaleFactor(1)
-            ->withBrowsershot(fn (Browsershot $browsershot) => $browsershot->preventUnsuccessfulResponse())
-            ->save($this->absolutePath());
+        return Cache::lock($lock, 180)->block($wait, function () {
+            if (($existing = $this->asset()) && ! $this->isDirty()) {
+                return $existing;
+            }
 
-        $asset = $this->container->makeAsset($this->path());
+            $this->ensureDirectoryExists();
 
-        $asset->save();
+            Screenshot::html($this->templateHtml())
+                ->width($this->socialImage->width())
+                ->height($this->socialImage->height())
+                ->deviceScaleFactor(1)
+                ->save($this->absolutePath());
 
-        $this->cacheContentHash();
+            $asset = $this->container->makeAsset($this->path());
 
-        return $asset;
+            $asset->save();
+
+            $this->replacePreviousImages($asset);
+
+            $this->cacheContentHash();
+
+            return $asset;
+        });
     }
 
     /**
@@ -112,11 +134,45 @@ class SocialImageGenerator
     }
 
     /**
-     * Find all existing generated images for this content.
+     * Find generated images whose files are still on disk.
+     *
+     * A listed path whose file is gone must not count as the current image,
+     * or the missing file is rendered and the page throws.
      *
      * @return Collection<int, Asset>
      */
     protected function assets(): Collection
+    {
+        return $this->matchingAssets()
+            ->filter(fn (Asset $asset) => $this->container->disk()->exists($asset->path()))
+            ->values();
+    }
+
+    /**
+     * Point previous generations at the asset just saved, then delete them.
+     *
+     * The new file is excluded so a same-second run does not remove the PNG it just wrote.
+     * replace() turns the reference listener off, deletes the previous asset, turns
+     * the listener back on, and dispatches AssetReplaced. The queued handler reads
+     * both paths from that event, so a listed path whose file is already gone is not stat'd.
+     *
+     * A control panel delete, any other delete(), and a page render of a listed path
+     * whose file is missing still throw on Statamic 6.40 until a missing file is
+     * treated as gone.
+     *
+     * @see https://github.com/statamic/cms/pull/15833
+     */
+    protected function replacePreviousImages(Asset $asset): void
+    {
+        $this->matchingAssets()
+            ->reject(fn (Asset $previous) => $previous->path() === $asset->path())
+            ->each(fn (Asset $previous) => $asset->replace($previous, true));
+    }
+
+    /**
+     * @return Collection<int, Asset>
+     */
+    protected function matchingAssets(): Collection
     {
         $directory = pathinfo($this->path(), PATHINFO_DIRNAME);
 
@@ -125,28 +181,11 @@ class SocialImageGenerator
             ->get();
     }
 
-    /**
-     * Delete all previously generated images for this content.
-     */
-    protected function deletePreviousImages(): void
-    {
-        $this->assets()->each->delete();
-    }
-
     protected function ensureDirectoryExists(): void
     {
         $directory = $this->absolutePath(pathinfo($this->path(), PATHINFO_DIRNAME));
 
         File::ensureDirectoryExists($directory);
-    }
-
-    protected function templateUrl(): string
-    {
-        return $this->socialImage->url(
-            $this->content->seo_social_images_theme,
-            $this->content->id(),
-            $this->content->locale()
-        );
     }
 
     /**
@@ -164,7 +203,16 @@ class SocialImageGenerator
      */
     protected function contentHash(): string
     {
-        return md5(once(fn () => Http::timeout(10)->get($this->templateUrl())->throw()->body()));
+        return md5($this->templateHtml());
+    }
+
+    protected function templateHtml(): string
+    {
+        return once(fn () => (new SocialImageView(
+            $this->socialImage,
+            $this->content,
+            $this->content->seo_social_images_theme,
+        ))->render());
     }
 
     protected function contentHashCacheKey(): string

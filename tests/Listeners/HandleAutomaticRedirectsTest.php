@@ -6,11 +6,11 @@ use Aerni\AdvancedSeo\Facades\Redirect;
 use Aerni\AdvancedSeo\Facades\Seo;
 use Aerni\AdvancedSeo\Redirects\AutomaticRedirectWriter;
 use Aerni\AdvancedSeo\Tests\Concerns\EnablesRedirects;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Statamic\Events\CollectionTreeEntriesMovedOrRemoved;
-use Statamic\Events\EntrySaved;
-use Statamic\Events\EntrySaving;
 use Statamic\Facades\Blink;
 use Statamic\Facades\Blueprint;
 use Statamic\Facades\Collection;
@@ -25,6 +25,11 @@ use Statamic\Testing\Concerns\PreventsSavingStacheItemsToDisk;
 uses(PreventsSavingStacheItemsToDisk::class, EnablesRedirects::class);
 
 beforeEach(function () {
+    // The array driver stores the entry object. A fetch during save then clears
+    // its snapshot. The file driver stores a copy, which is what production uses.
+    config(['cache.default' => 'file']);
+    Cache::store('file')->flush();
+
     Site::setSites([
         'default' => ['name' => 'Default', 'url' => '/', 'locale' => 'en'],
     ]);
@@ -190,6 +195,246 @@ describe('entry redirects', function () {
         } finally {
             config(['app.timezone' => $timezone]);
         }
+    });
+
+    it('redirects control panel date changes independently of display timezones', function (string $appTimezone, string $cpTimezone, ?string $displayTimezone, string $input, string $oldPath, string $newPath) {
+        $originalTimezone = date_default_timezone_get();
+
+        try {
+            config([
+                'app.timezone' => $appTimezone,
+                'statamic.cp.default_timezone' => $cpTimezone,
+                'statamic.system.display_timezone' => $displayTimezone,
+            ]);
+            date_default_timezone_set($appTimezone);
+            $this->travelTo(Carbon::parse('2024-02-01 12:00:00', $appTimezone));
+
+            Collection::make('journal')->dated(true)->routes('/{{ date format="Y-m-d-H-i" }}/{{ slug }}')->sites(['default'])->saveQuietly();
+            Blueprint::make('collections.journal::journal')->setContents([
+                'tabs' => [
+                    'main' => [
+                        'sections' => [[
+                            'fields' => [[
+                                'handle' => 'date',
+                                'field' => [
+                                    'type' => 'date',
+                                    'time_enabled' => true,
+                                ],
+                            ]],
+                        ]],
+                    ],
+                ],
+            ])->save();
+            Blink::flush();
+
+            $entry = Entry::make()->collection('journal')->locale('default')->slug('post');
+            $fieldtype = $entry->blueprint()->field('date')->fieldtype();
+            $entry->date($fieldtype->augment($fieldtype->process($input)))->save();
+            $newDate = Carbon::parse($input)->addHour()->toIso8601String();
+
+            $entry->date($fieldtype->augment($fieldtype->process($newDate)))->save();
+
+            expect(Redirect::resolve($oldPath, 'default')?->destination)->toBe('http://localhost'.$newPath);
+        } finally {
+            date_default_timezone_set($originalTimezone);
+        }
+    })->with([
+        'UTC storage, Zurich CP' => ['UTC', 'Europe/Zurich', null, '2024-01-14T23:30:00Z', '/2024-01-14-23-30/post', '/2024-01-15-00-30/post'],
+        'Zurich storage, Zurich CP' => ['Europe/Zurich', 'Europe/Zurich', null, '2024-01-14T23:30:00Z', '/2024-01-15-00-30/post', '/2024-01-15-01-30/post'],
+        'separate frontend timezone' => ['UTC', 'Europe/Zurich', 'America/New_York', '2024-01-14T23:30:00Z', '/2024-01-14-18-30/post', '/2024-01-14-19-30/post'],
+        'three different timezones' => ['Europe/Zurich', 'America/New_York', 'UTC', '2024-01-15T05:30:00Z', '/2024-01-15-05-30/post', '/2024-01-15-06-30/post'],
+    ]);
+
+    describe('Stache dates around the repeated DST hour', function () {
+        beforeEach(function () {
+            $this->originalPhpTimezone = date_default_timezone_get();
+            config(['app.timezone' => 'Europe/Zurich', 'statamic.system.display_timezone' => 'UTC']);
+            date_default_timezone_set('Europe/Zurich');
+            $this->travelTo(Carbon::parse('2024-10-28 12:00:00', 'Europe/Zurich'));
+            Collection::make('journal')->dated(true)->routes('/{{ date format="Y-m-d-H-i-s" }}/{{ slug }}')->sites(['default'])->saveQuietly();
+            Blueprint::make('collections.journal::journal')->setContents([
+                'tabs' => [
+                    'main' => [
+                        'sections' => [[
+                            'fields' => [[
+                                'handle' => 'date',
+                                'field' => [
+                                    'type' => 'date',
+                                    'time_enabled' => true,
+                                    'time_seconds_enabled' => true,
+                                ],
+                            ]],
+                        ]],
+                    ],
+                ],
+            ])->save();
+            Blink::flush();
+        });
+
+        afterEach(function () {
+            date_default_timezone_set($this->originalPhpTimezone);
+        });
+
+        it('redirects between repeated local times despite an unchanged filename', function (string $initial, string $updated, string $oldPath, string $newPath, string $siteUrl, string $baseUrl) {
+            Site::setSites(['default' => ['name' => 'Default', 'url' => $siteUrl, 'locale' => 'en']]);
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse($initial)))->save();
+            $filename = $entry->initialPath();
+
+            $entry->date(Carbon::parse($updated))->save();
+
+            expect($entry->initialPath())->toBe($filename)
+                ->and($entry->uri())->toBe($newPath)
+                ->and(Redirect::resolve($oldPath, 'default')?->destination)->toBe($baseUrl.$newPath);
+        })->with([
+            'later occurrence' => ['2024-10-27T00:30:45Z', '2024-10-27T01:30:45Z', '/2024-10-27-00-30-45/post', '/2024-10-27-01-30-45/post'],
+            'earlier occurrence' => ['2024-10-27T01:30:45Z', '2024-10-27T00:30:45Z', '/2024-10-27-01-30-45/post', '/2024-10-27-00-30-45/post'],
+        ])->with([
+            'root site' => ['/', 'http://localhost'],
+            'prefixed site' => ['https://example.com/fr', 'https://example.com/fr'],
+        ]);
+
+        it('uses the indexed URL when a repeated-hour date and slug both change', function () {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('old')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+
+            $entry->date(Carbon::parse('2024-10-27T01:30:45Z'))->slug('new')->save();
+
+            expect(Redirect::resolve('/2024-10-27-00-30-45/old', 'default')?->destination)->toBe('http://localhost/2024-10-27-01-30-45/new');
+        });
+
+        it('uses the indexed URL when the old date was in the repeated hour', function () {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+
+            $entry->date(Carbon::parse('2024-10-28T00:30:45Z'))->save();
+
+            expect(Redirect::resolve('/2024-10-27-00-30-45/post', 'default')?->destination)->toBe('http://localhost/2024-10-28-00-30-45/post');
+        });
+
+        it('does not recreate a removed redirect on an unchanged later save', function () {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+            $entry->date(Carbon::parse('2024-10-27T01:30:45Z'))->save();
+            forgetRedirects();
+
+            $entry->set('title', 'Updated')->save();
+
+            expect(Redirect::query()->get())->toHaveCount(0);
+        });
+
+        it('creates no redirect when a repeated-hour date stays unchanged', function (string $timestamp) {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse($timestamp)))->save();
+
+            $entry->set('title', 'Updated')->save();
+
+            expect(Redirect::query()->get())->toHaveCount(0);
+        })->with(['2024-10-27T00:30:45Z', '2024-10-27T01:30:45Z']);
+
+        it('redirects inherited localized dates between repeated local times', function () {
+            Site::setSites([
+                'en' => ['name' => 'EN', 'url' => '/', 'locale' => 'en'],
+                'fr' => ['name' => 'FR', 'url' => '/fr', 'locale' => 'fr'],
+            ]);
+            Collection::find('journal')->sites(['en', 'fr'])->saveQuietly();
+            Blink::flush();
+            $en = tap(Entry::make()->collection('journal')->locale('en')->slug('post')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+            $en->makeLocalization('fr')->slug('article')->save();
+
+            $en->date(Carbon::parse('2024-10-27T01:30:45Z'))->save();
+
+            expect(Redirect::resolve('/2024-10-27-00-30-45/post', 'en')?->destination)->toBe('http://localhost/2024-10-27-01-30-45/post')
+                ->and(Redirect::resolve('/2024-10-27-00-30-45/article', 'fr')?->destination)->toBe('http://localhost/fr/2024-10-27-01-30-45/article');
+        });
+
+        it('refreshes inherited publication dates on consecutive origin saves', function () {
+            $this->travelTo(Carbon::parse('2026-10-28 12:00:00', 'Europe/Zurich'));
+            Site::setSites([
+                'en' => ['name' => 'EN', 'url' => '/', 'locale' => 'en'],
+                'fr' => ['name' => 'FR', 'url' => '/fr', 'locale' => 'fr'],
+            ]);
+            Collection::find('journal')->routes('/{year}/{slug}')->futureDateBehavior('private')->sites(['en', 'fr'])->saveQuietly();
+            Blink::flush();
+            $en = tap(Entry::make()->collection('journal')->locale('en')->slug('post')->date('2999-06-20-120000'))->save();
+            $en->makeLocalization('fr')->slug('article')->save();
+            forgetRedirects();
+
+            $en->date('2024-06-20-120000')->save();
+
+            expect(Redirect::query()->get())->toHaveCount(0);
+
+            $en->date('2025-06-20-120000')->save();
+
+            expect(Redirect::resolve('/2024/article', 'fr')?->destination)->toBe('http://localhost/fr/2025/article');
+        });
+
+        it('redirects mounted content when its mount moves between repeated local times', function () {
+            $mount = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+            Collection::make('articles')->routes('/{mount}/{slug}')->mount($mount->id())->sites(['default'])->saveQuietly();
+            Blink::flush();
+            Entry::make()->collection('articles')->locale('default')->slug('hello')->save();
+
+            $mount->date(Carbon::parse('2024-10-27T01:30:45Z'))->save();
+
+            expect(Redirect::resolve('/2024-10-27-00-30-45/post/hello', 'default')?->destination)->toBe('http://localhost/2024-10-27-01-30-45/post/hello');
+        });
+
+        it('redirects structured child pages when their parent moves between repeated local times', function () {
+            Collection::find('journal')->routes('/{{ parent_uri }}/{{ date format="Y-m-d-H-i-s" }}/{{ slug }}')->structureContents(['root' => true])->saveQuietly();
+            Blink::flush();
+            $home = tap(Entry::make()->collection('journal')->locale('default')->slug('home')->date('2024-01-01'))->save();
+            $parent = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-10-27T01:30:45Z')))->save();
+            $child = tap(Entry::make()->collection('journal')->locale('default')->slug('child')->date(Carbon::parse('2024-10-26T12:00:00Z')))->save();
+            Collection::find('journal')->structure()->in('default')->tree([
+                ['entry' => $home->id()],
+                ['entry' => $parent->id(), 'children' => [['entry' => $child->id()]]],
+            ])->save();
+            forgetRedirects();
+
+            $parent->date(Carbon::parse('2024-10-27T00:30:45Z'))->save();
+
+            expect(Redirect::resolve('/2024-10-27-01-30-45/post/2024-10-26-12-00-00/child', 'default')?->destination)->toBe('http://localhost/2024-10-27-00-30-45/post/2024-10-26-12-00-00/child');
+        });
+
+        it('reconstructs ordinary changes when a missing URI index sees an edited cached entry', function (string $change, string $value, string $newPath) {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-01-15T00:30:45Z')))->save();
+            Stache::store('entries')->store('journal')->index('uri')->clear();
+
+            $entry->{$change}($value)->save();
+
+            expect(Redirect::resolve('/2024-01-15-00-30-45/post', 'default')?->destination)->toBe('http://localhost'.$newPath);
+        })->with([
+            'slug' => ['slug', 'new', '/2024-01-15-00-30-45/new'],
+            'date' => ['date', '2024-01-16-013045', '/2024-01-16-00-30-45/post'],
+        ]);
+
+        it('reconstructs ordinary changes after clearing entry and URI caches', function (string $change, string $value, string $newPath) {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-01-15T00:30:45Z')))->save();
+            $id = $entry->id();
+            $store = Stache::store('entries')->store('journal');
+            $store->index('uri')->clear();
+            $store->forgetItem($id);
+            Blink::flush();
+            $entry = Entry::find($id);
+
+            $entry->{$change}($value)->save();
+
+            expect(Redirect::resolve('/2024-01-15-00-30-45/post', 'default')?->destination)->toBe('http://localhost'.$newPath);
+        })->with([
+            'slug' => ['slug', 'new', '/2024-01-15-00-30-45/new'],
+            'date' => ['date', '2024-01-16-013045', '/2024-01-16-00-30-45/post'],
+        ]);
+
+        it('uses the canonical file URL after rebuilding a fully cold Stache', function () {
+            $entry = tap(Entry::make()->collection('journal')->locale('default')->slug('post')->date(Carbon::parse('2024-10-27T00:30:45Z')))->save();
+            $store = Stache::store('entries')->store('journal');
+            $store->index('uri')->clear();
+            $store->forgetItem($entry->id());
+            Blink::flush();
+            $entry = Entry::findByUri('/2024-10-27-01-30-45/post', 'default');
+
+            expect($entry)->not->toBeNull();
+
+            $entry->date(Carbon::parse('2024-10-27T00:30:45Z'))->save();
+
+            expect(Redirect::resolve('/2024-10-27-01-30-45/post', 'default')?->destination)->toBe('http://localhost/2024-10-27-00-30-45/post');
+        });
     });
 
     it('creates a redirect when a dated entry without a filename date gets an explicit date', function () {
@@ -361,55 +606,6 @@ describe('entry redirects', function () {
         $entry->set('category', 'updates')->save();
 
         expect(Redirect::query()->where('site', 'default')->get())->toHaveCount(0);
-    });
-
-    // The Eloquent driver leaves initialPath() null but keeps getOriginal()
-    // reliable. An entry with a synced original and no initial path reproduces
-    // that condition without standing up the whole Eloquent entries driver.
-    it('captures the old url via getOriginal when there is no initial path', function () {
-        $entry = Entry::make()->id('abc')->collection('pages')->locale('default')->slug('old')->published(true);
-        $entry->syncOriginal();
-        $entry->slug('new');
-
-        event(new EntrySaving($entry));
-        event(new EntrySaved($entry));
-
-        $redirect = Redirect::query()->where('site', 'default')->where('source', '/old')->first();
-
-        expect($redirect)->not->toBeNull()
-            ->and($redirect->destination())->toBe('entry::abc');
-    });
-
-    it('captures the old dated url via getOriginal when there is no initial path', function () {
-        Collection::make('posts')->dated(true)->routes('/blog/{year}/{slug}')->sites(['default'])->saveQuietly();
-
-        $entry = Entry::make()->id('xyz')->collection('posts')->locale('default')->slug('post')->date('2024-01-15')->published(true);
-        $entry->syncOriginal();
-        $entry->date('2025-06-20');
-
-        event(new EntrySaving($entry));
-        event(new EntrySaved($entry));
-
-        $redirect = Redirect::query()->where('site', 'default')->where('source', '/blog/2024/post')->first();
-
-        expect($redirect)->not->toBeNull()
-            ->and($redirect->destination())->toBe('entry::xyz');
-    });
-
-    it('captures the old route token url via getOriginal when there is no initial path', function () {
-        Collection::find('pages')->routes('/{category}/{slug}')->save();
-
-        $entry = Entry::make()->id('abc')->collection('pages')->locale('default')->slug('post')->set('category', 'news')->published(true);
-        $entry->syncOriginal();
-        $entry->set('category', 'updates');
-
-        event(new EntrySaving($entry));
-        event(new EntrySaved($entry));
-
-        $redirect = Redirect::query()->where('site', 'default')->where('source', '/news/post')->first();
-
-        expect($redirect)->not->toBeNull()
-            ->and($redirect->destination())->toBe('entry::abc');
     });
 
     it('creates a prefix-stripped redirect in the entry site on a multisite collection', function () {
@@ -2826,3 +3022,384 @@ function redirectMap()
     return Redirect::query()->where('site', 'default')->get()
         ->mapWithKeys(fn ($redirect) => [$redirect->source() => $redirect->destination()]);
 }
+
+describe('collection taxonomy index redirects', function () {
+    beforeEach(function () {
+        Collection::make('pages')->routes('/{slug}')->sites(['default'])->saveQuietly();
+        Taxonomy::make('tags')->sites(['default'])->saveQuietly();
+    });
+
+    it('redirects an empty collection taxonomy index when its mount moves', function (bool $mountPublished) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog')->published($mountPublished))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount) {
+            forgetRedirects();
+
+            $mount->slug('journal')->save();
+
+            expect(redirectMap()->get('/blog/tags'))->toBe('/journal/tags')
+                ->and(Redirect::resolve('/blog/tags', 'default')?->destination)->toBe('/journal/tags');
+        });
+    })->with([
+        'published mount' => [true],
+        'draft mount' => [false],
+    ]);
+});
+
+describe('collection taxonomy index lifecycle', function () {
+    beforeEach(function () {
+        Collection::make('pages')->routes('/{slug}')->sites(['default'])->saveQuietly();
+        Taxonomy::make('tags')->sites(['default'])->saveQuietly();
+    });
+
+    it('respects the index view and taxonomy redirect settings independently of entry settings', function (bool $viewExists, bool $taxonomyEnabled, bool $collectionEnabled, bool $globalEnabled, bool $expected) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+        Seo::find('taxonomies::tags')->config()->set('redirects', $taxonomyEnabled)->save();
+        Seo::find('collections::posts')->config()->set('redirects', $collectionEnabled)->save();
+        config(['advanced-seo.redirects.enabled' => $globalEnabled]);
+
+        withTermViews($viewExists ? ['posts.tags.index'] : [], function () use ($mount, $expected) {
+            forgetRedirects();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBe($expected);
+        });
+    })->with([
+        'public index' => [true, true, true, true, true],
+        'missing index view' => [false, true, true, true, false],
+        'taxonomy redirects disabled' => [true, false, true, true, false],
+        'entry redirects disabled' => [true, true, false, true, true],
+        'redirect feature disabled' => [true, true, true, false, false],
+    ]);
+
+    it('keeps index redirects direct and removes them when the URL is reclaimed', function () {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount) {
+            forgetRedirects();
+            $mount->slug('journal')->save();
+            $mount->slug('news')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->first()?->destination())->toBe('/news/tags')
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/journal/tags')->first()?->destination())->toBe('/news/tags');
+
+            $mount->slug('blog')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBeFalse()
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/journal/tags')->first()?->destination())->toBe('/blog/tags')
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/news/tags')->first()?->destination())->toBe('/blog/tags');
+        });
+    });
+
+    it('preserves manual index redirects and only clears automatic redirects at the new URL', function (RedirectOrigin $currentOrigin) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount, $currentOrigin) {
+            forgetRedirects();
+            Redirect::make()->source('/blog/tags')->destination('/manual-old')->site('default')->origin(RedirectOrigin::Manual)->save();
+            Redirect::make()->source('/journal/tags')->destination('/manual-current')->site('default')->origin($currentOrigin)->save();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->first()?->destination())->toBe('/manual-old')
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/journal/tags')->exists())->toBe($currentOrigin === RedirectOrigin::Manual);
+        });
+    })->with([
+        'automatic current source' => [RedirectOrigin::Automatic],
+        'manual current source' => [RedirectOrigin::Manual],
+    ]);
+
+    it('checks localized index views and collection sites before redirecting inherited moves', function (bool $germanView) {
+        Site::setSites([
+            'en' => ['url' => 'https://example.com', 'locale' => 'en'],
+            'de' => ['url' => 'https://example.com/de', 'locale' => 'de'],
+            'fr' => ['url' => 'https://example.fr', 'locale' => 'fr'],
+        ]);
+        Collection::find('pages')->routes('/{category}/{slug}')->sites(['en', 'de', 'fr'])->saveQuietly();
+        Taxonomy::find('tags')->sites(['en', 'de', 'fr'])->saveQuietly();
+        Blink::flush();
+        $mount = tap(Entry::make()->collection('pages')->locale('en')->slug('blog')->set('category', 'news'))->save();
+        $mount->makeLocalization('de')->slug('artikel')->save();
+        $mount->makeLocalization('fr')->slug('journal')->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['en', 'de'])->saveQuietly();
+        Blink::flush();
+        $views = ['en.posts.tags.index', 'fr.posts.tags.index'];
+        if ($germanView) {
+            $views[] = 'de.posts.tags.index';
+        }
+
+        withTermViews($views, function () use ($mount, $germanView) {
+            forgetRedirects();
+
+            $mount->set('category', 'updates')->save();
+
+            expect(Redirect::query()->where('site', 'en')->where('source', '/news/blog/tags')->first()?->destination())->toBe('/updates/blog/tags')
+                ->and(Redirect::query()->where('site', 'de')->where('source', '/news/artikel/tags')->exists())->toBe($germanView)
+                ->and(Redirect::query()->where('site', 'fr')->where('source', '/news/journal/tags')->exists())->toBeFalse();
+        });
+    })->with(['German index view exists' => true, 'German index view missing' => false]);
+
+    it('redirects an index with no entries or terms when its mount moves in a tree', function () {
+        Collection::find('pages')->routes('/{parent_uri}/{slug}')->structureContents(['root' => true])->saveQuietly();
+        $home = tap(Entry::make()->collection('pages')->locale('default')->slug('home'))->save();
+        $about = tap(Entry::make()->collection('pages')->locale('default')->slug('about'))->save();
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::find('pages')->structure()->in('default')->tree([
+            ['entry' => $home->id()], ['entry' => $about->id()], ['entry' => $mount->id()],
+        ])->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($home, $about, $mount) {
+            forgetRedirects();
+
+            Collection::find('pages')->structure()->in('default')->tree([
+                ['entry' => $home->id()],
+                ['entry' => $about->id(), 'children' => [['entry' => $mount->id()]]],
+            ])->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->first()?->destination())->toBe('/about/blog/tags');
+        });
+    });
+
+    it('follows nested mounts even when the intermediate collection disables entry redirects', function () {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->sites(['default'])->saveQuietly();
+        Blink::flush();
+        $post = tap(Entry::make()->collection('posts')->locale('default')->slug('hello'))->save();
+        Collection::make('replies')->routes('/{mount}/{slug}')->mount($post->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+        Seo::find('collections::posts')->config()->set('redirects', false)->save();
+
+        withTermViews(['replies.tags.index'], function () use ($mount) {
+            forgetRedirects();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/hello/tags')->first()?->destination())->toBe('/journal/hello/tags');
+        });
+    });
+
+    it('does not redirect an old index still owned by another mounted collection', function () {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('other-pages')->routes('/{slug}')->sites(['default'])->saveQuietly();
+        Blink::flush();
+        $other = tap(Entry::make()->collection('other-pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Collection::make('archives')->routes('/{mount}/{slug}')->mount($other->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index', 'archives.tags.index'], function () use ($mount) {
+            forgetRedirects();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBeFalse();
+        });
+    });
+
+    it('cleans up index redirects when their collection or taxonomy is deleted', function (bool $deleteCollection, bool $removeView) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount, $deleteCollection, $removeView) {
+            forgetRedirects();
+            $mount->slug('journal')->save();
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBeTrue();
+            Redirect::make()->source('/manual-index')->destination('/journal/tags')->site('default')->origin(RedirectOrigin::Manual)->save();
+            if ($removeView) {
+                File::delete(resource_path('views/posts/tags/index.antlers.html'));
+            }
+
+            $deleteCollection ? Collection::find('posts')->delete() : Taxonomy::find('tags')->delete();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBeFalse()
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/manual-index')->exists())->toBeTrue();
+        });
+    })->with([
+        'collection deleted' => [true, false],
+        'taxonomy deleted' => [false, false],
+        'collection deleted after view removed' => [true, true],
+        'taxonomy deleted after view removed' => [false, true],
+    ]);
+
+    it('protects public taxonomy indexes from automatic redirects', function (string $source, array $views, bool $public) {
+        Collection::make('posts')->routes('/posts/{slug}')->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews($views, function () use ($source, $public) {
+            forgetRedirects();
+
+            app(AutomaticRedirectWriter::class)->create($source, '/moved', 'default');
+
+            expect(Redirect::query()->where('site', 'default')->where('source', $source)->exists())->toBe(! $public);
+        });
+    })->with([
+        'canonical index' => ['/tags', ['tags.index'], true],
+        'unmounted collection index' => ['/posts/tags', ['posts.tags.index'], true],
+        'missing collection index view' => ['/posts/tags', [], false],
+    ]);
+
+    it('uses the public hyphenated taxonomy path for index redirects', function () {
+        Taxonomy::make('topic_tags')->sites(['default'])->saveQuietly();
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['topic_tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.topic_tags.index'], function () use ($mount) {
+            forgetRedirects();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/topic-tags')->first()?->destination())->toBe('/journal/topic-tags')
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/blog/topic_tags')->exists())->toBeFalse();
+        });
+    });
+
+    it('clears stale index redirects without creating a redirect when the mount URL stays unchanged', function () {
+        Collection::find('pages')->routes('/fixed')->saveQuietly();
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount) {
+            forgetRedirects();
+            Redirect::make()->source('/fixed/tags')->destination('/stale')->site('default')->origin(RedirectOrigin::Automatic)->save();
+
+            $mount->slug('journal')->save();
+
+            expect(Redirect::query()->where('site', 'default')->get())->toHaveCount(0);
+        });
+    });
+
+    it('keeps redirects whose destination index remains public through another collection', function () {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        $other = tap(Entry::make()->collection('pages')->locale('default')->slug('journal'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Collection::make('archives')->routes('/{mount}/{slug}')->mount($other->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index', 'archives.tags.index'], function () use ($mount) {
+            forgetRedirects();
+            $mount->slug('journal')->save();
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->exists())->toBeTrue();
+
+            Collection::find('posts')->delete();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->first()?->destination())->toBe('/journal/tags');
+        });
+    });
+
+    it('cleans collection term redirects on collection deletion while keeping canonical and manual redirects', function () {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index', 'posts.tags.show', 'tags.show'], function () use ($mount) {
+            $term = tap(Term::make()->taxonomy('tags')->inDefaultLocale()->slug('design')->data(['title' => 'Design']))->save();
+            forgetRedirects();
+            $term->slug('branding')->save();
+            $mount->slug('journal')->save();
+            Redirect::make()->source('/manual-term')->destination('/journal/tags/branding')->site('default')->origin(RedirectOrigin::Manual)->save();
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags/design')->first()?->destination())->toBe('/journal/tags/branding');
+
+            Collection::find('posts')->delete();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags/design')->exists())->toBeFalse()
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/blog/tags/branding')->exists())->toBeFalse()
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/tags/design')->first()?->destination())->toBe('/tags/branding')
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/manual-term')->exists())->toBeTrue();
+        });
+    });
+
+    it('keeps redirects when a published entry still serves the deleted index destination', function (bool $deleteCollection) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount, $deleteCollection) {
+            forgetRedirects();
+            $mount->slug('journal')->save();
+            Collection::make('landings')->routes('/journal/{slug}')->sites(['default'])->saveQuietly();
+            Blink::flush();
+            $landing = Entry::make()->collection('landings')->locale('default')->slug('tags');
+            $landing->saveQuietly();
+
+            $deleteCollection ? Collection::find('posts')->delete() : Taxonomy::find('tags')->delete();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', '/blog/tags')->first()?->destination())->toBe('/journal/tags')
+                ->and(Entry::findByUri('/journal/tags', 'default')?->id())->toBe($landing->id());
+        });
+    })->with(['collection removed' => true, 'taxonomy removed' => false]);
+
+    it('keeps only destinations that remain public after their mount entry disappears', function (bool $deleteCollection, bool $nested) {
+        $mount = tap(Entry::make()->collection('pages')->locale('default')->slug('blog'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies($nested ? [] : ['tags'])->sites(['default'])->saveQuietly();
+        Blink::flush();
+        if ($nested) {
+            $post = tap(Entry::make()->collection('posts')->locale('default')->slug('hello'))->save();
+            Collection::make('replies')->routes('/{mount}/{slug}')->mount($post->id())->taxonomies(['tags'])->sites(['default'])->saveQuietly();
+            Blink::flush();
+        }
+        $collection = $nested ? 'replies' : 'posts';
+        $oldPath = $nested ? '/blog/hello/tags' : '/blog/tags';
+        $currentPath = $nested ? '/journal/hello/tags' : '/journal/tags';
+
+        withTermViews([$collection.'.tags.index', $collection.'.tags.show'], function () use ($mount, $deleteCollection, $nested, $oldPath, $currentPath) {
+            tap(Term::make()->taxonomy('tags')->inDefaultLocale()->slug('design')->data(['title' => 'Design']))->save();
+            forgetRedirects();
+            $mount->slug('journal')->save();
+            Redirect::make()->source('/manual-mount-index')->destination($currentPath)->site('default')->origin(RedirectOrigin::Manual)->save();
+            expect(Redirect::query()->where('site', 'default')->where('source', $oldPath)->exists())->toBeTrue();
+
+            $deleteCollection ? Collection::find('pages')->delete() : $mount->delete();
+
+            expect(Redirect::query()->where('site', 'default')->where('source', $oldPath)->exists())->toBe($nested)
+                ->and(Redirect::query()->where('site', 'default')->where('source', $oldPath.'/design')->exists())->toBe($nested)
+                ->and(Redirect::query()->where('site', 'default')->where('source', '/manual-mount-index')->exists())->toBeTrue()
+                ->and(Taxonomy::findByUri($currentPath, 'default')?->uri())->toBe($nested ? $currentPath : null);
+        });
+    })->with([
+        'mount entry deleted' => [false, false],
+        'mount collection deleted' => [true, false],
+        'nested mount entry deleted' => [false, true],
+        'nested mount collection deleted' => [true, true],
+    ]);
+
+    it('cleans a deleted translated mount without removing sibling-site index redirects', function () {
+        Site::setSites([
+            'en' => ['url' => 'https://example.com', 'locale' => 'en'],
+            'de' => ['url' => 'https://example.com/de', 'locale' => 'de'],
+        ]);
+        Collection::find('pages')->sites(['en', 'de'])->saveQuietly();
+        Taxonomy::find('tags')->sites(['en', 'de'])->saveQuietly();
+        Blink::flush();
+        $mount = tap(Entry::make()->collection('pages')->locale('en')->slug('blog'))->save();
+        $german = tap($mount->makeLocalization('de')->slug('artikel'))->save();
+        Collection::make('posts')->routes('/{mount}/{slug}')->mount($mount->id())->taxonomies(['tags'])->sites(['en', 'de'])->saveQuietly();
+        Blink::flush();
+
+        withTermViews(['posts.tags.index'], function () use ($mount, $german) {
+            forgetRedirects();
+            $mount->slug('news')->save();
+            $german = Entry::find($german->id());
+            $german->slug('neu')->save();
+            expect(Redirect::query()->where('site', 'de')->where('source', '/artikel/tags')->exists())->toBeTrue();
+
+            $german->delete();
+
+            expect(Redirect::query()->where('site', 'de')->where('source', '/artikel/tags')->exists())->toBeFalse()
+                ->and(Redirect::query()->where('site', 'en')->where('source', '/blog/tags')->first()?->destination())->toBe('/news/tags');
+        });
+    });
+});
