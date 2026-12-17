@@ -65,6 +65,38 @@ it('sorts sets by handle', function () {
     expect(Seo::whereType('taxonomies')->map->handle()->all())->toBe(['categories', 'tags']);
 });
 
+it('finds a collection created after the registry was cached', function () {
+    expect(Seo::all())->not->toBeEmpty();
+
+    StatamicCollection::make('events')->save();
+
+    expect(Seo::find('collections::events'))->not->toBeNull();
+});
+
+it('does not find a collection deleted after the registry was cached', function () {
+    expect(Seo::find('collections::pages'))->not->toBeNull();
+
+    StatamicCollection::find('pages')->delete();
+
+    expect(Seo::find('collections::pages'))->toBeNull();
+});
+
+it('finds a taxonomy created after the registry was cached', function () {
+    expect(Seo::all())->not->toBeEmpty();
+
+    Taxonomy::make('authors')->save();
+
+    expect(Seo::find('taxonomies::authors'))->not->toBeNull();
+});
+
+it('does not find a taxonomy deleted after the registry was cached', function () {
+    expect(Seo::find('taxonomies::tags'))->not->toBeNull();
+
+    Taxonomy::find('tags')->delete();
+
+    expect(Seo::find('taxonomies::tags'))->toBeNull();
+});
+
 it('creates all statically defined site sets', function () {
     expect(Seo::whereType('site')->map->handle()->all())
         ->toBe(['defaults']);

@@ -15,4 +15,9 @@ abstract class Registry
     {
         return Blink::once(static::class.'::all', fn () => new $this->collection($this->items()));
     }
+
+    public function flush(): void
+    {
+        Blink::forget(static::class.'::all');
+    }
 }

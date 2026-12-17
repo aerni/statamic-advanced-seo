@@ -45,6 +45,19 @@ it('refreshes cache after blink flush', function () {
         ->and($firstCall->all())->toBe($secondCall->all());
 });
 
+it('refreshes cache after registry flush', function () {
+    $registry = new TestRegistryOne;
+
+    $firstCall = $registry->all();
+
+    $registry->flush();
+
+    $secondCall = $registry->all();
+
+    expect($firstCall)->not->toBe($secondCall)
+        ->and($firstCall->all())->toBe($secondCall->all());
+});
+
 it('shares cached results across multiple instances of same registry', function () {
     $registry1 = new TestRegistryOne;
     $registry2 = new TestRegistryOne;

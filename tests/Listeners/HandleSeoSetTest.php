@@ -3,7 +3,6 @@
 use Aerni\AdvancedSeo\Facades\Seo;
 use Aerni\AdvancedSeo\Facades\SeoConfig;
 use Aerni\AdvancedSeo\Facades\SeoLocalization;
-use Aerni\AdvancedSeo\Registries\SeoSetRegistry;
 use Statamic\Facades\Blink;
 use Statamic\Facades\Collection;
 use Statamic\Facades\Site;
@@ -19,6 +18,32 @@ beforeEach(function () {
         'english' => ['name' => 'English', 'url' => '/', 'locale' => 'en'],
         'german' => ['name' => 'German', 'url' => '/de', 'locale' => 'de'],
     ]);
+});
+
+it('writes SEO config when a collection is created after the registry was cached', function () {
+    Collection::make('pages')->sites(['english', 'german'])->saveQuietly();
+
+    expect(Seo::find('collections::pages'))->not->toBeNull();
+
+    Collection::make('blog')->sites(['english', 'german'])->save();
+
+    expect(Seo::find('collections::blog'))->not->toBeNull()
+        ->and(SeoConfig::find('collections::blog'))->not->toBeNull();
+
+    Collection::find('blog')->entryBlueprint();
+});
+
+it('writes SEO config when a taxonomy is created after the registry was cached', function () {
+    Taxonomy::make('tags')->sites(['english', 'german'])->saveQuietly();
+
+    expect(Seo::find('taxonomies::tags'))->not->toBeNull();
+
+    Taxonomy::make('categories')->sites(['english', 'german'])->save();
+
+    expect(Seo::find('taxonomies::categories'))->not->toBeNull()
+        ->and(SeoConfig::find('taxonomies::categories'))->not->toBeNull();
+
+    Taxonomy::find('categories')->termBlueprint();
 });
 
 it('deletes SEO config and localizations when a collection is deleted', function () {
@@ -44,9 +69,6 @@ it('deletes SEO config and localizations when a collection is deleted', function
     $pages->config();
     $pagesBlinkKey = "advanced-seo::{$pages->id()}::config";
     expect(Blink::has($pagesBlinkKey))->toBeTrue();
-
-    /* Drop only the registry cache so Seo::find cannot use a pre-delete set list. */
-    Blink::forget(SeoSetRegistry::class.'::all');
 
     Collection::find('pages')->delete();
 
@@ -79,8 +101,6 @@ it('deletes SEO config and localizations when a taxonomy is deleted', function (
     $tags->config();
     $tagsBlinkKey = "advanced-seo::{$tags->id()}::config";
     expect(Blink::has($tagsBlinkKey))->toBeTrue();
-
-    Blink::forget(SeoSetRegistry::class.'::all');
 
     Taxonomy::find('tags')->delete();
 
