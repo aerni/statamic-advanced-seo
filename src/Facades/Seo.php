@@ -12,6 +12,7 @@ use Illuminate\Support\Facades\Facade;
  * @method static \Illuminate\Support\Collection groups()
  * @method static mixed defaultValue(string $key, mixed $default = null)
  * @method static \Aerni\AdvancedSeo\SeoSets\SeoData data()
+ * @method static void flush()
  *
  * @see SeoService
  */
